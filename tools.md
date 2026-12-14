@@ -44,6 +44,7 @@ der Datei sind ein Fehler.
 | `environments.<NAME>.hosts`, `.description` | `SPLUNK_HOST_<NAME>`, `SPLUNK_DESCRIPTION_<NAME>` |
 | `blockedHosts`, `protectedHosts`, `redactionFile` | `SPLUNK_BLOCKED_HOSTS`, `SPLUNK_PROTECTED_HOSTS`, `SPLUNK_REDACTION_FILE` |
 | `app`, `sourcetype`, `index`, `excludeActuator`, `actuatorField`, `excludeTerms`, `allowedIndexes` (oben oder je Umgebung) | `SPLUNK_APP`, `SPLUNK_SOURCETYPE`, … (je Umgebung mit Suffix `_<NAME>`) |
+| `defaultMode` | `SPLUNK_DEFAULT_MODE` |
 | `maxRows`, `maxOutputChars`, `searchTimeoutS`, `defaultEarliest`, `enableKvstore` | `SPLUNK_MAX_ROWS`, … |
 
 Die Variablen im Einzelnen:
@@ -75,8 +76,9 @@ Die Variablen im Einzelnen:
 | `SPLUNK_WEB_PORT` | nein | `8443` | Port von Splunk Web, für `meta.web_url`. Abweichende Adresse per `SPLUNK_WEB_URL` |
 | `SPLUNK_LOCALE` | nein | `de-DE` | Sprachpräfix im Splunk-Web-Pfad |
 | `SPLUNK_DEFAULT_EARLIEST` | nein | `-24h` | Zeitfenster, wenn das Modell keines angibt |
-| `SPLUNK_MAX_ROWS` | nein | `1000` | Harte Obergrenze für Ergebniszeilen pro Aufruf |
-| `SPLUNK_MAX_OUTPUT_CHARS` | nein | `40000` | Harte Obergrenze für die Antwortgröße |
+| `SPLUNK_DEFAULT_MODE` | nein | `eco` | Antwortmodus `eco` oder `full`, pro Aufruf mit `mode` überschreibbar |
+| `SPLUNK_MAX_ROWS` | nein | `1000` | Obergrenze für `max_rows` und `max_fields` |
+| `SPLUNK_MAX_OUTPUT_CHARS` | nein | `40000` | Obergrenze für den JSON-Text einschließlich Metadaten, mindestens 128 Zeichen |
 | `SPLUNK_SEARCH_TIMEOUT_S` | nein | `120` | Max. Wartezeit für `splunk_search` |
 | `SPLUNK_REQUEST_TIMEOUT_MS` | nein | `60000` | Zeitlimit je HTTP-Anfrage an Splunk |
 | `SPLUNK_DEBUG` | nein | `false` | Protokolliert jeden Splunk-Aufruf auf stderr |
@@ -116,28 +118,38 @@ Gemini akzeptiert nur eine Teilmenge von JSON Schema. Deshalb gilt für alle Too
 
 1. **Flache Parameter**: nur `string`, `integer`, `number`, `boolean`, `array` von Strings. Keine verschachtelten Objekte.
 2. **Keine** `anyOf` / `oneOf` / `allOf`, kein `$ref`, keine Union-Typen, kein `null`-Typ. In zod also kein `.union()`, `.nullable()`, `.discriminatedUnion()`.
-3. Optionale Werte werden weggelassen, nicht als `null` gesendet. Defaults stehen in der `description`, angewendet werden sie im Server.
+3. Optionale Werte werden weggelassen, nicht als `null` gesendet. Der Server wendet die Standardwerte an und nennt gemeinsame Regeln in den MCP-Instructions.
 4. `enum` nur auf Strings.
 5. Tool-Namen: `snake_case`, Präfix `splunk_`, nur `[a-z0-9_]`, höchstens 40 Zeichen (die CLI kann den Servernamen voranstellen).
-6. Jede `description` beginnt mit dem Zweck in einem Satz und sagt, **wann** das Tool zu wählen ist und welches Tool typischerweise danach folgt.
+6. Die `description` beschreibt kurz den Zweck. Gemeinsame Hinweise stehen einmal in den MCP-Instructions.
 7. Zeitangaben immer als Splunk-Zeitmodifikator-String (`-15m`, `-7d@d`, `2026-10-01T00:00:00`), nie als Objekt.
 
 ### 1.4 Antwortformat
 
-Alle Tools liefern genau einen `text`-Content mit kompaktem JSON:
+Der optionale Parameter `mode` gilt für genau einen Aufruf, auch bei parallelen Anfragen. Ohne Angabe gilt `defaultMode` (voreingestellt auf `eco`). Ein Job speichert keinen Modus. Die Metadaten und die Pseudonymisierung bleiben in beiden Modi gleich. Der Link `meta.web_url` entfällt wie bisher bei aktiver Pseudonymisierung.
+
+| Grenze | `eco` | `full` |
+|---|---:|---:|
+| Standard für `max_rows` | 10 | 100 |
+| Maximale Zeichen im JSON-Text | 8.000 | 40.000 |
+| Zeichen aus `_raw` vor dem Kürzungshinweis | 300 | 2.000 |
+| Standard für `max_fields` | 15 | 50 |
+| Beispielwerte pro Feld | 2 | 5 |
+
+Alle Tools liefern jeweils einen `text`-Block mit kompaktem JSON.
 
 ```json
 {
   "ok": true,
-  "data": [ ... ],
-  "meta": { "count": 50, "total": 1234, "truncated": true, "next_offset": 50, "sid": "…" },
-  "hint": "Result truncated. Call splunk_get_job_results with offset=50 or narrow the search."
+  "data": [{"count": 17}],
+  "meta": { "count": 1, "total": 1234, "truncated": true, "next_offset": 1, "sid": "…" },
+  "hint": "Result truncated. Call splunk_get_job_results with offset=1 or narrow the search."
 }
 ```
 
-- `truncated` + `hint` sind Pflicht, sobald gekürzt wurde, damit das Modell nicht von Vollständigkeit ausgeht.
-- Interne Felder (`_bkt`, `_cd`, `_si`, `_serial`, `_indextime`, …) werden entfernt; `_time` und `_raw` bleiben. `_raw` wird pro Event auf 2000 Zeichen gekürzt.
-- Fehler: `isError: true` und `{ "ok": false, "error": { "code", "message", "splunk_messages": [] }, "hint": "…" }`. Splunk-Meldungen (z. B. SPL-Syntaxfehler) werden wörtlich durchgereicht, damit das Modell sich selbst korrigieren kann.
+- Bei Kürzung durch das Zeichenlimit kennzeichnet `meta.truncated` die unvollständige Ausgabe. Für die nächste Seite zählt ausschließlich `meta.next_offset`, da blockierte Treffer nicht angezeigt werden.
+- Interne Felder (`_bkt`, `_cd`, `_si`, `_serial`, `_indextime`, …) werden entfernt; `_time` und `_raw` bleiben. `_raw` wird erst nach der Pseudonymisierung gekürzt und trägt dann einen Hinweis auf die ausgelassenen Zeichen.
+- Fehler: `isError: true` und `{ "ok": false, "error": { "code", "message", "splunk_messages": [] }, "hint": "…" }`. Splunk-Meldungen (z. B. SPL-Syntaxfehler) unterliegen ebenfalls der Pseudonymisierung und dem Zeichenlimit.
 
 ### 1.5 Passwort-Verschlüsselung
 
@@ -165,7 +177,7 @@ Das Passwort steht nie im Klartext in einer Datei. In der `.env` im Projektordne
 Es gibt **eine** Splunk-Instanz. Eine Umgebung ist nichts anderes als ein fester Host-Filter darauf.
 
 - **Definition:** Jede Variable `SPLUNK_HOST_<NAME>` legt eine Umgebung an (Name aus Großbuchstaben und Ziffern). Der Wert nennt den oder die Hosts: einzelner Name, Kommaliste oder Wildcard.
-- **Auswahl:** Jedes Tool hat den Pflichtparameter `environment` (String-Enum aus den konfigurierten Namen). Es gibt keinen Default und keinen gemerkten Zustand: Nennt der Benutzer keine Umgebung, muss Gemini nachfragen.
+- **Auswahl:** Jedes Tool außer `splunk_list_environments` hat den Pflichtparameter `environment` (String-Enum aus den konfigurierten Namen). Es gibt keinen Default und keinen gemerkten Zustand: Nennt der Benutzer keine Umgebung, muss Gemini nachfragen.
 - **Wirkung:** Jede Suche bekommt zwingend `host=<Hosts der Umgebung>` vorangestellt. Das lässt sich pro Aufruf **nicht** überschreiben oder abschalten.
 - **Gemeinsam für alle Umgebungen:** URL, Zertifikat, Zugangsdaten, Sourcetype. Es gibt nur eine Anmeldung und eine Session.
 - **Job-IDs:** Eine `sid` gilt nur in der Umgebung und Sitzung, die sie erzeugt hat. Jede Antwort trägt `meta.environment`.
@@ -257,13 +269,14 @@ Bewusst **18 (bzw. 19) statt 40 Tools**: Je kleiner die Auswahl, desto treffsich
 
 ## 3. Tools im Detail
 
-**Gemeinsamer Parameter:** Alle Tools außer `splunk_list_environments` haben als ersten Pflichtparameter
+Alle Tools akzeptieren `mode`. Außer bei `splunk_list_environments` ist zusätzlich `environment` erforderlich.
 
 | Parameter | Typ | Pflicht | Beschreibung |
 |---|---|---|---|
-| `environment` | string enum (die konfigurierten Namen) | ja | "Environment to query. Each environment is a fixed set of hosts. Ask the user if it was not stated; never guess." |
+| `environment` | string enum | ja | Vom Benutzer gewählte Umgebung, im Zweifel nachfragen. |
+| `mode` | string enum | nein | `eco` oder `full` gemäß Abschnitt 1.4 |
 
-Er ist in den Tabellen unten nicht jedes Mal wiederholt.
+Die folgenden Tabellen lassen diese gemeinsamen Parameter aus.
 
 ### 3.0 Umgebungen
 
@@ -271,7 +284,7 @@ Er ist in den Tabellen unten nicht jedes Mal wiederholt.
 
 > List the configured Splunk environments. Use this when the user has not said which environment to use, then ask them to choose.
 
-Keine Parameter. Rückgabe je Umgebung: `name`, `description`, `hosts`, `app`, `default_sourcetype`, `default_index`, `excluded`. Die gesperrten Hosts werden nicht genannt. Baut keine Verbindung auf.
+Nur der optionale Parameter `mode`. Rückgabe je Umgebung: `name`, `description`, `hosts`, `app`, `default_sourcetype`, `default_index`, `excluded`. Die gesperrten Hosts werden nicht genannt. Baut keine Verbindung auf.
 
 ### 3.1 Suche
 
@@ -284,7 +297,7 @@ Keine Parameter. Rückgabe je Umgebung: `name`, `description`, `hosts`, `app`, `
 | `query` | string | ja | Ereignissuche ohne Host-Filter, z. B. `level=ERROR \| stats count by logger`. Darf nicht mit `\|` beginnen |
 | `earliest` | string | nein | Default `SPLUNK_DEFAULT_EARLIEST` |
 | `latest` | string | nein | Default `now` |
-| `max_rows` | integer | nein | Default 100, gedeckelt auf `SPLUNK_MAX_ROWS` |
+| `max_rows` | integer | nein | Standard 10 (ECO) oder 100 (FULL), gedeckelt auf `SPLUNK_MAX_ROWS` |
 | `app` | string | nein | App-Kontext, Default `SPLUNK_APP` |
 | `fields` | string[] | nein | Nur diese Felder zurückgeben |
 | `sourcetype` | string | nein | Ersetzt den Standard-Sourcetype für diesen Aufruf |
@@ -321,7 +334,7 @@ Gilt für alle drei Job-Tools: Sie akzeptieren nur `sid`s, die dieser Server in 
 |---|---|---|---|
 | `sid` | string | ja | |
 | `offset` | integer | nein | Default 0 |
-| `max_rows` | integer | nein | Default 100 |
+| `max_rows` | integer | nein | Standard 10 (ECO) oder 100 (FULL) |
 | `fields` | string[] | nein | |
 
 - **Endpunkt:** `GET /services/search/v2/jobs/{sid}/results?offset=&count=`
@@ -368,7 +381,7 @@ Parameter: `sid` (string, Pflicht). **Endpunkt:** `POST /services/search/v2/jobs
 | `index` | string | nein | Default: `SPLUNK_INDEX`, sonst die Standard-Indizes der Rolle |
 | `kind` | string enum `sourcetypes` \| `sources` | nein | Default `sourcetypes` |
 | `earliest` | string | nein | Default `-7d` |
-| `max_rows` | integer | nein | Default 100 |
+| `max_rows` | integer | nein | Standard 10 (ECO) oder 100 (FULL) |
 
 - **Umsetzung:** Vom Server gebaut, nicht vom Modell: `| tstats count … where [index=…] host=<Umgebung> NOT host=<gesperrt> by sourcetype | sort - totalCount | head {max_rows}`
 - **Rückgabe:** `name`, `total_count`, `first_time`, `last_time`.
@@ -384,10 +397,10 @@ Parameter: `sid` (string, Pflicht). **Endpunkt:** `POST /services/search/v2/jobs
 | `sourcetype` | string | nein | Default: `SPLUNK_SOURCETYPE` |
 | `earliest` | string | nein | Default `-1h` |
 | `sample_size` | integer | nein | Default 5000 Events |
-| `max_fields` | integer | nein | Default 50 |
+| `max_fields` | integer | nein | Standard 15 (ECO) oder 50 (FULL), höchstens 200 und höchstens `SPLUNK_MAX_ROWS` |
 
-- **Umsetzung:** `<Präfix aus 1.9> | head {sample_size} | fieldsummary maxvals=5 | sort - count | head {max_fields}`
-- **Rückgabe:** `field`, `count`, `distinct_count`, `is_numeric`, `top_values` (max. 5).
+- **Umsetzung:** `<Präfix aus 1.9> | head {sample_size} | fieldsummary maxvals={2 oder 5} | sort - count | head {max_fields}`
+- **Rückgabe:** `field`, `count`, `distinct_count`, `is_numeric`, `top_values` (maximal 2 in ECO oder 5 in FULL).
 
 #### `splunk_get_server_info`
 
@@ -415,7 +428,7 @@ Keine Parameter. **Endpunkt:** `GET /services/authentication/current-context`.
 | `app` | string | nein | Default: alle Apps (`-`) |
 | `only_alerts` | boolean | nein | Nur Einträge mit Alert-Bedingung |
 | `only_scheduled` | boolean | nein | |
-| `max_rows` | integer | nein | Default 50 |
+| `max_rows` | integer | nein | Standard 10 (ECO) oder 100 (FULL) |
 | `offset` | integer | nein | |
 
 - **Endpunkt:** `GET /servicesNS/-/{app}/saved/searches`
@@ -438,7 +451,7 @@ Parameter: `name` (string, Pflicht), `app` (string, optional).
 | `app` | string | nein | |
 | `earliest` | string | nein | Überschreibt das gespeicherte Zeitfenster |
 | `latest` | string | nein | |
-| `max_rows` | integer | nein | Default 100 |
+| `max_rows` | integer | nein | Standard 10 (ECO) oder 100 (FULL) |
 
 - **Umsetzung:** Die gespeicherte Suche wird **nicht** unverändert gestartet. Der Server liest ihre SPL, prüft sie nach den Regeln aus 4.1, stellt den Host-Filter aus 1.9 davor und führt sie wie `splunk_search` aus.
 - Gespeicherte Suchen mit Subsearches, Macros oder generierenden Kommandos werden mit `QUERY_NOT_ALLOWED` abgelehnt.
@@ -450,7 +463,7 @@ Parameter: `name` (string, Pflicht), `app` (string, optional).
 | Parameter | Typ | Pflicht | Beschreibung |
 |---|---|---|---|
 | `name` | string | nein | Nur dieser Alert |
-| `max_rows` | integer | nein | Default 50 |
+| `max_rows` | integer | nein | Standard 10 (ECO) oder 100 (FULL) |
 
 - **Endpunkte:** `GET /services/alerts/fired_alerts` bzw. `…/fired_alerts/{name}`
 - **Rückgabe ohne `name`:** je Alert `alert_name`, `triggered_count`, `app`.
@@ -467,7 +480,7 @@ Parameter: `name` (string, Pflicht), `app` (string, optional).
 | `type` | string enum `macros` \| `lookups` \| `datamodels` \| `dashboards` \| `apps` | ja | |
 | `filter` | string | nein | Teilstring im Namen |
 | `app` | string | nein | |
-| `max_rows` | integer | nein | Default 50 |
+| `max_rows` | integer | nein | Standard 10 (ECO) oder 100 (FULL) |
 | `offset` | integer | nein | |
 
 | `type` | Endpunkt |
@@ -490,7 +503,7 @@ Rückgabe einheitlich: `name`, `app`, `owner`, `sharing`, `summary` (typabhängi
 | `name` | string | ja |
 | `app` | string | nein |
 
-- Dashboards: XML/JSON-Quelltext (`eai:data`), gekürzt auf `SPLUNK_MAX_OUTPUT_CHARS`.
+- Dashboards: XML/JSON-Quelltext (`eai:data`), gekürzt gemäß Abschnitt 1.4.
 - Datamodels: Objekt- und Feldliste statt des rohen JSON.
 - Lookup-**Inhalte** sind nicht abrufbar (`inputlookup` ist gesperrt, siehe 4.1).
 
@@ -509,7 +522,7 @@ Nur registriert mit `SPLUNK_ENABLE_KVSTORE=true`. KV-Store-Inhalte lassen sich k
 | `query` | string | nein | JSON-Query als String, z. B. `{"status":"open"}` |
 | `fields` | string[] | nein | |
 | `sort` | string | nein | z. B. `_key:1` |
-| `max_rows` | integer | nein | Default 100 |
+| `max_rows` | integer | nein | Standard 10 (ECO) oder 100 (FULL) |
 | `offset` | integer | nein | |
 
 - **Endpunkte:** `GET /servicesNS/nobody/{app}/storage/collections/config` bzw. `…/storage/collections/data/{collection}`
@@ -559,8 +572,10 @@ Der Server arbeitet mit dem persönlichen AD-Konto des Benutzers; einen Service-
 
 ### 4.3 Größe und Laufzeit
 
-- Zeilenlimit (`SPLUNK_MAX_ROWS`) und Zeichenlimit (`SPLUNK_MAX_OUTPUT_CHARS`) werden beide durchgesetzt; das engere gewinnt.
-- Gekürzt wird zeilenweise von hinten, nie mitten im JSON.
+- Explizite Werte für `max_rows` und `max_fields` ersetzen den jeweiligen Standard bis zum globalen Zeilenlimit. Für die Antwort gilt die kleinere Grenze aus Modus und `SPLUNK_MAX_OUTPUT_CHARS`.
+- Listen verlieren bei Platzmangel ganze Zeilen am Ende. Einzelobjekte können verkürzte Texte oder Listen enthalten. Das JSON bleibt gültig.
+- Passt die erste Zeile nicht, erhält der Aufrufer keine Empfehlung für denselben Offset. Mit derselben `sid` kann er weniger Felder oder `mode: "full"` anfordern. Bei einer erneuten Abfrage derselben Zeile den ursprünglichen Offset verwenden.
+- Passen schon die Metadaten nicht in die Antwort, liefert der Server `OUTPUT_TOO_LARGE` und nach Möglichkeit die `sid`. Erfolgreiche Antworten behalten die Metadaten.
 - Jobs aus `splunk_search` bekommen eine kurze TTL (`auto_cancel=300`), damit keine Reste auf dem Search Head liegen bleiben.
 
 ### 4.4 Geheimnisse und Logging
@@ -645,6 +660,7 @@ Sie können implizit Werte aus allen Feldern kopieren oder Werte unter anderen F
 | `INDEX_NOT_ALLOWED` | Index nicht in der Allowlist | Erlaubte Indizes werden mitgeliefert |
 | `JOB_NOT_DONE` | Ergebnisse noch nicht verfügbar | `splunk_get_job_status` |
 | `JOB_FAILED` | Suchjob ist fehlgeschlagen | Splunk-Meldungen lesen, Query korrigieren |
+| `OUTPUT_TOO_LARGE` | Antwort passt selbst nach Kürzung nicht ins Zeichenlimit | FULL verwenden oder Anfrage eingrenzen |
 | `INVALID_ARGUMENT` | Parameter ungültig (z. B. KV-Store-Query kein JSON) | Parameter korrigieren |
 | `TLS_FINGERPRINT_MISSING` | Modus `pinned` ohne hinterlegten Fingerprint | `node dist/cli.js fingerprint <url>` ausführen |
 | `CONFIG_ERROR` | Konfiguration unvollständig oder fehlerhaft | Server startet nicht; Meldung auf stderr |
@@ -666,7 +682,8 @@ Sie können implizit Werte aus allen Feldern kopieren oder Werte unter anderen F
 2. (optional) splunk_list_indexes     → Welche Indizes gibt es?
 3. splunk_get_field_summary(index, …) → Welche Felder?
 4. splunk_search(query, earliest, …)  → Aggregiert fragen, kleines max_rows
-5. Bei truncated=true                 → Query enger fassen oder splunk_get_job_results(offset)
+5. Details derselben Seite            → splunk_get_job_results(sid, mode="full", offset, max_rows=1)
+6. Weitere Seite bei Bedarf           → splunk_get_job_results(sid, offset=meta.next_offset)
 ```
 
 Der Server liefert diesen Ablauf beim Verbinden als MCP-`instructions` mit. Eigene Ergänzungen können zusätzlich in eine `GEMINI.md` geschrieben werden.

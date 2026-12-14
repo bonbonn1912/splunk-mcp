@@ -127,6 +127,7 @@ function cmdCheck(): void {
         : "pinned, ABER tlsFingerprint FEHLT"
       : c.tlsMode;
   process.stdout.write(`Konfiguration ist gültig.\n  Splunk:           ${c.url}  (tls=${tlsInfo})\n`);
+  process.stdout.write(`  Standardmodus:    ${config.defaultMode}\n`);
   process.stdout.write(`  Gesperrte Hosts:  ${config.blockedHosts.join(", ") || "–"}\n`);
   process.stdout.write(`  Geschützte Hosts: ${config.protectedHosts.join(", ") || "–"}\n`);
   process.stdout.write(

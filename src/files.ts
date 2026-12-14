@@ -80,6 +80,7 @@ const TOP_KEYS: Record<string, string> = {
   protectedHosts: "SPLUNK_PROTECTED_HOSTS",
   redactionFile: "SPLUNK_REDACTION_FILE",
   enableKvstore: "SPLUNK_ENABLE_KVSTORE",
+  defaultMode: "SPLUNK_DEFAULT_MODE",
   defaultEarliest: "SPLUNK_DEFAULT_EARLIEST",
   maxRows: "SPLUNK_MAX_ROWS",
   maxOutputChars: "SPLUNK_MAX_OUTPUT_CHARS",

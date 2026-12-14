@@ -1,13 +1,12 @@
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { SplunkMcpError } from "./errors.js";
+import { profiles } from "./mode.js";
 import type { Redactor } from "./redact.js";
 
 export type Row = Record<string, unknown>;
 
-const RAW_LIMIT = 2000;
-
 /** Removes Splunk-internal fields and shortens _raw after any redaction. */
-export function cleanRow(row: Row, fields?: string[]): Row {
+export function cleanRow(row: Row, fields?: string[], rawLimit: number = profiles.full.raw): Row {
   const out: Row = {};
   const wanted = fields && fields.length > 0 ? new Set(fields) : undefined;
   for (const [k, v] of Object.entries(row)) {
@@ -16,8 +15,8 @@ export function cleanRow(row: Row, fields?: string[]): Row {
     } else if (k.startsWith("_") && k !== "_time" && k !== "_raw") {
       continue;
     }
-    if (k === "_raw" && typeof v === "string" && v.length > RAW_LIMIT) {
-      out[k] = `${v.slice(0, RAW_LIMIT)}… [${v.length - RAW_LIMIT} more chars]`;
+    if (k === "_raw" && typeof v === "string" && v.length > rawLimit) {
+      out[k] = `${v.slice(0, rawLimit)}… [${v.length - rawLimit} more chars]`;
     } else {
       out[k] = v;
     }
@@ -27,17 +26,14 @@ export function cleanRow(row: Row, fields?: string[]): Row {
 
 export interface Payload {
   data: unknown;
+  /** Zero-based source positions for rows that survived filtering. Never serialized. */
+  positions?: readonly number[];
   meta?: Record<string, unknown>;
   hint?: string;
   /** Only server-generated job identifiers may bypass content redaction. */
   controlDataKeys?: readonly "sid"[];
 }
 
-/**
- * Serialises a result as compact JSON. If `data` is an array and the output
- * would exceed the limit, rows are dropped from the end (never mid-JSON) and
- * the truncation is reported in meta + hint.
- */
 let redactor: Redactor | undefined;
 
 /** Every successful tool result passes through ok(), so this covers all tools. */
@@ -86,89 +82,129 @@ function sanitizePayload(payload: Payload): Payload {
   };
 }
 
+/** Largest prefix that fits, measured after JSON escaping and metadata updates. */
+function prefixLength(length: number, fits: (n: number) => boolean): number {
+  let lo = 0;
+  let hi = length;
+  while (lo < hi) {
+    const mid = Math.ceil((lo + hi) / 2);
+    if (fits(mid)) lo = mid;
+    else hi = mid - 1;
+  }
+  return lo;
+}
+
+/** Keep object keys and job controls intact. Nested lists lose whole entries. */
+function fitObject(obj: Row, render: () => string, maxChars: number, preserve: readonly string[] = []): string {
+  const values = Object.entries(obj)
+    .filter(([k, v]) => !preserve.includes(k) && (typeof v === "string" || Array.isArray(v)))
+    .map(([k, v]) => ({ k, value: v as string | unknown[], size: JSON.stringify(v).length }))
+    .sort((a, b) => b.size - a.size);
+  for (const { k, value } of values) {
+    const take = (n: number) => {
+      obj[k] = typeof value === "string" ? value.slice(0, n) + "…" : value.slice(0, n);
+    };
+    take(0);
+    if (render().length > maxChars) continue;
+    const n = prefixLength(value.length, (length) => {
+      take(length);
+      return render().length <= maxChars;
+    });
+    take(n);
+    break;
+  }
+  return render();
+}
+
+/** Never silently strip search metadata from a successful result. */
+function tooLarge(meta: Row, maxChars: number, code = "OUTPUT_TOO_LARGE"): CallToolResult {
+  const error = { code, message: "Output too large. Request less data or use full mode." };
+  const controls = { sid: meta.sid, environment: meta.environment, offset: meta.offset };
+  let text = JSON.stringify({ ok: false, error, meta: controls });
+  if (text.length > maxChars) {
+    error.message = "Output too large.";
+    text = JSON.stringify({ ok: false, error, meta: { sid: meta.sid } });
+  }
+  if (text.length > maxChars) text = JSON.stringify({ ok: false, error });
+  return { content: [{ type: "text", text }], isError: true };
+}
+
 export function ok(payload: Payload, maxChars: number, truncationHint?: string): CallToolResult {
   const sanitized = sanitizePayload(payload);
   let data = sanitized.data;
-  const meta: Record<string, unknown> = { ...(sanitized.meta ?? {}) };
+  const meta: Row = { ...sanitized.meta };
   let hint = typeof sanitized.hint === "string" ? sanitized.hint : undefined;
-
   const render = () => JSON.stringify({ ok: true, data, meta, ...(hint ? { hint } : {}) });
 
   let text = render();
   if (text.length > maxChars && Array.isArray(data)) {
-    const rows = data as unknown[];
-    const original = rows.length;
-    // The truncation notes are part of the output, so set them before measuring.
+    const rows = data;
+    const nextOffset = meta.next_offset;
     meta.truncated = true;
-    hint = applyRedaction(truncationHint ?? "Output was cut to fit the size limit. Narrow the request or page with offset.");
+    hint = applyRedaction(truncationHint ?? "Size limit. Narrow the request or use full mode.");
     const take = (n: number) => {
       data = rows.slice(0, n);
       meta.count = n;
-      meta.dropped_for_size = original - n;
-      if (typeof meta.offset === "number") meta.next_offset = meta.offset + n;
+      meta.dropped_for_size = rows.length - n;
+      if (typeof meta.offset === "number") {
+        // Positions refer to the unfiltered Splunk page, including blocked rows.
+        if (n === rows.length) meta.next_offset = nextOffset;
+        else if (n > 0) meta.next_offset = meta.offset + (payload.positions?.[n] ?? n);
+        else delete meta.next_offset;
+      }
     };
-    // Binary search for the largest prefix that fits.
-    let lo = 0;
-    let hi = original;
-    while (lo < hi) {
-      const mid = Math.ceil((lo + hi) / 2);
-      take(mid);
-      if (render().length <= maxChars) lo = mid;
-      else hi = mid - 1;
+    const n = prefixLength(rows.length, (length) => {
+      take(length);
+      return render().length <= maxChars;
+    });
+    take(n);
+    if (n === 0 && rows.length > 0 && typeof meta.offset === "number") {
+      hint = applyRedaction("First row too large. Request fewer fields or use full mode. Do not repeat this page.");
+      delete meta.next_offset;
     }
-    take(lo);
     text = render();
   } else if (text.length > maxChars && typeof data === "object" && data !== null) {
-    // Single large object: shorten the longest string values.
-    const obj = { ...(data as Record<string, unknown>) };
-    const over = text.length - maxChars;
-    const longest = Object.entries(obj)
-      .filter(([, v]) => typeof v === "string")
-      .sort(([, a], [, b]) => (b as string).length - (a as string).length)[0];
-    if (longest) {
-      const [k, v] = longest as [string, string];
-      const keep = Math.max(0, v.length - over - 200);
-      obj[k] = `${v.slice(0, keep)}… [cut, ${v.length - keep} more chars]`;
-      data = obj;
-      meta.truncated = true;
-      hint = applyRedaction(truncationHint ?? "A long value was cut to fit the size limit.");
-      text = render();
-    }
+    const obj = { ...(data as Row) };
+    data = obj;
+    meta.truncated = true;
+    hint = applyRedaction(truncationHint ?? "Size limit. Some values were shortened.");
+    text = fitObject(obj, render, maxChars, payload.controlDataKeys);
+  }
+  if (text.length > maxChars) {
+    const sid = payload.controlDataKeys && (data as Row)?.sid;
+    return tooLarge(sid ? { ...meta, sid } : meta, maxChars);
   }
   return { content: [{ type: "text", text }] };
 }
 
-export function fail(err: unknown): CallToolResult {
-  let body: Record<string, unknown>;
-  if (err instanceof SplunkMcpError) {
-    body = {
-      ok: false,
-      error: {
-        code: err.code,
-        message: err.message,
-        ...(err.splunkMessages.length > 0 ? { splunk_messages: err.splunkMessages } : {}),
-      },
-      ...(err.meta ? { meta: err.meta } : {}),
-      ...(err.hint ? { hint: err.hint } : {}),
-    };
-  } else {
-    const message = err instanceof Error ? err.message : String(err);
-    body = { ok: false, error: { code: "INTERNAL", message } };
-  }
-  const error = body.error as Record<string, unknown>;
-  const { code, ...errorContent } = error;
+export function fail(err: unknown, maxChars: number = profiles.full.chars): CallToolResult {
+  const known = err instanceof SplunkMcpError ? err : undefined;
+  const code = known?.code ?? "INTERNAL";
   const sanitized = sanitizePayload({
-    data: errorContent,
-    meta: body.meta as Record<string, unknown> | undefined,
-    hint: body.hint as string | undefined,
+    data: {
+      message: err instanceof Error ? err.message : String(err),
+      ...(known?.splunkMessages.length ? { splunk_messages: known.splunkMessages } : {}),
+    },
+    meta: known?.meta,
+    hint: known?.hint,
   });
-  const safeBody = {
+  const error = sanitized.data as Row;
+  const meta = { ...sanitized.meta };
+  let hint = sanitized.hint;
+  const render = () => JSON.stringify({
     ok: false,
-    error: { code, ...(sanitized.data as Record<string, unknown>) },
-    ...(body.meta ? { meta: sanitized.meta } : {}),
-    ...(sanitized.hint ? { hint: sanitized.hint } : {}),
-  };
-  return { content: [{ type: "text", text: JSON.stringify(safeBody) }], isError: true };
+    error: { code, ...error },
+    ...(Object.keys(meta).length ? { meta } : {}),
+    ...(hint ? { hint } : {}),
+  });
+  let text = render();
+  if (text.length > maxChars) {
+    meta.truncated = true;
+    hint = undefined;
+    text = fitObject(error, render, maxChars);
+    if (text.length > maxChars) return tooLarge(meta, maxChars, code);
+  }
+  return { content: [{ type: "text", text }], isError: true };
 }
 
 /** Splunk epoch seconds (number or string) to ISO 8601; passes other values through. */

@@ -3,6 +3,7 @@ import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
 import { ClientPool, enc, type SplunkClient } from "./client.js";
 import { type Config, log } from "./config.js";
+import { MODES, limitsFor, profiles, type Limits } from "./mode.js";
 import { SplunkMcpError } from "./errors.js";
 import { contains, fail, isoTime, ok, type Row } from "./format.js";
 import { assertOwnJob, clampRows, createJob, dropBlockedRows, jobResults, jobStatus, runSearch, webUrl } from "./search.js";
@@ -19,7 +20,7 @@ interface Feed {
 }
 
 type Shape = Record<string, z.ZodType>;
-type Ctx = { client: SplunkClient; config: Config };
+type Ctx = { client: SplunkClient; limits: Limits };
 
 const INDEX_NAME = /^[A-Za-z0-9_*.\-]+$/;
 
@@ -40,9 +41,8 @@ function sanitizeFilter(filter?: string): string | undefined {
 
 export function registerTools(server: McpServer, config: Config, pool: ClientPool): void {
   const envNames = [...config.environments.keys()] as [string, ...string[]];
-  const environment = z
-    .enum(envNames)
-    .describe("Environment to query. Each environment is a fixed set of hosts. Ask the user if it was not stated; never guess.");
+  const environment = z.enum(envNames);
+  const mode = z.enum(MODES).optional();
 
   /** Registers a read-only tool that takes `environment` as its first parameter. */
   function tool<S extends Shape>(
@@ -55,45 +55,43 @@ export function registerTools(server: McpServer, config: Config, pool: ClientPoo
       name,
       {
         description,
-        inputSchema: { environment, ...shape },
+        inputSchema: { environment, mode, ...shape },
         annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
       },
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       (async (args: any) => {
         const started = Date.now();
+        const limits = limitsFor(config, args.mode);
         try {
           const client = pool.get(String(args.environment));
-          const result = await handler(args, { client, config });
+          const result = await handler(args, { client, limits });
           log(`${name} ${client.env.name} ok ${Date.now() - started} ms`);
           return result;
         } catch (err) {
           log(`${name} ${String(args?.environment)} failed ${Date.now() - started} ms: ${err instanceof Error ? err.message : String(err)}`);
-          return fail(err);
+          return fail(err, limits.chars);
         }
         // eslint-disable-next-line @typescript-eslint/no-explicit-any
       }) as any,
     );
   }
 
-  const maxRows = (fallback: number) =>
-    z.number().int().min(1).optional().describe(`Maximum rows to return. Default ${fallback}, capped at ${config.maxRows}.`);
-  const offset = z.number().int().min(0).optional().describe("Number of rows to skip. Default 0.");
-  const appParam = z.string().optional().describe("Splunk app context. Default: the app configured for the environment.");
-  const anyAppParam = z.string().optional().describe("Limit to one Splunk app. Default: all apps.");
-  const earliestParam = (dflt: string) =>
-    z.string().optional().describe(`Start of the time range as Splunk time modifier, e.g. -15m, -7d@d, 2026-10-01T00:00:00. Default ${dflt}.`);
-  const latestParam = z.string().optional().describe("End of the time range as Splunk time modifier. Default now.");
+  const maxRows = z.number().int().min(1).optional();
+  const offset = z.number().int().min(0).optional();
+  const appParam = z.string().optional();
+  const anyAppParam = z.string().optional().describe("Default: all apps.");
+  const earliestParam = (dflt: string) => z.string().optional().describe(`Default: ${dflt}.`);
+  const latestParam = z.string().optional();
 
   // ---------------------------------------------------------------- 3.0
   server.registerTool(
     "splunk_list_environments",
     {
-      description:
-        "List the configured environments with their hosts, app, default sourcetype and active exclusion filters. Use this when the user has not said which environment to use, then ask them to choose.",
-      inputSchema: {},
+      description: "List environments, hosts, defaults and exclusions. Ask which to use.",
+      inputSchema: { mode },
       annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
     },
-    async () =>
+    async (args) =>
       ok(
         {
           data: [...config.environments.values()].map((e) => ({
@@ -110,19 +108,16 @@ export function registerTools(server: McpServer, config: Config, pool: ClientPoo
             session: pool.connection.sessionState,
             pseudonymised: config.redactor !== undefined,
           },
-          hint: "Every search is limited to the hosts of the chosen environment. Other hosts cannot be searched.",
+          hint: "Searches are restricted to the selected hosts.",
         },
-        config.maxOutputChars,
+        limitsFor(config, args.mode).chars,
       ),
   );
 
   // ---------------------------------------------------------------- 3.1 search
   const scopeShape = {
-    sourcetype: z.string().optional().describe("Overrides the default sourcetype for this call."),
-    include_excluded: z
-      .boolean()
-      .optional()
-      .describe("true = disable the exclusion filters (e.g. Spring /actuator requests) for this call. Default false."),
+    sourcetype: z.string().optional(),
+    include_excluded: z.boolean().optional().describe("Bypass optional exclusions only."),
   };
 
   function prepare(
@@ -150,53 +145,50 @@ export function registerTools(server: McpServer, config: Config, pool: ClientPoo
 
   tool(
     "splunk_search",
-    "Run an SPL event search and wait for the results. Use this for most questions about log data. The host filter of the environment, allowed index list, default sourcetype and exclusion filters are added automatically and cannot be removed; meta.effective_query shows what actually ran. Write only search terms followed by pipes (stats, eval, where, rex, timechart, ...). Not allowed: a leading pipe, subsearches in [ ], macros, and commands that read other data (append, join, lookup, tstats, inputlookup, ...). Always set a time range and keep max_rows small; prefer aggregating over fetching raw events. For searches expected to run longer than about two minutes use splunk_start_search.",
+    "Run an SPL event search. Scope is automatic. Prefer stats and select fields. For long searches use splunk_start_search.",
     {
-      query: z
-        .string()
-        .describe("SPL event search without host filter, e.g. `level=ERROR | stats count by logger`. Must not start with a pipe."),
+      query: z.string().describe("Example: level=ERROR | stats count by logger"),
       earliest: earliestParam(config.defaultEarliest),
       latest: latestParam,
-      max_rows: maxRows(100),
+      max_rows: maxRows,
       app: appParam,
-      fields: z.array(z.string()).optional().describe("Return only these fields."),
+      fields: z.array(z.string()).optional(),
       ...scopeShape,
     },
     async (args, ctx) => {
-      const { client } = ctx;
+      const { client, limits } = ctx;
       const { scoped, earliest, latest, app } = prepare(args, ctx);
-      const limit = clampRows(args.max_rows, 100, config);
-      const { sid, status, rows, fetched, blocked, messages } = await runSearch(client, config, scoped.query, {
+      const limit = clampRows(args.max_rows, limits.rows, config);
+      const { sid, status, rows, fetched, positions, blocked, messages } = await runSearch(client, config, scoped.query, {
         earliest,
         latest,
         app,
         maxRows: limit,
+        rawLimit: limits.raw,
         fields: args.fields,
       });
       const truncated = status.result_count > fetched;
       const hints: string[] = [];
-      if (truncated) {
-        hints.push(
-          `Showing ${fetched} of ${status.result_count} results. Aggregate in SPL or call splunk_get_job_results with sid and offset=${fetched}.`,
-        );
+      if (truncated && fetched > 0) {
+        hints.push("Aggregate or use splunk_get_job_results with meta.sid and meta.next_offset.");
       }
       const note = blockedNote(blocked);
       if (note) hints.push(note);
       if (rows.length === 0 && blocked === 0) {
-        hints.push(
-          "No results. Check meta.effective_query: the host filter, the default sourcetype or the exclusion filter may be the reason. Widen the time range, or use sourcetype / include_excluded if the user wants that.",
-        );
+        hints.push("No results. Check meta.effective_query and the time range.");
       }
       if (earliest === "0" || earliest === "1") hints.push("This was an all-time search, which is expensive.");
       return ok(
         {
           data: rows,
+          positions,
           meta: {
             environment: client.env.name,
             sid,
             count: rows.length,
             total: status.result_count,
             offset: 0,
+            ...(truncated && fetched > 0 ? { next_offset: fetched } : {}),
             scan_count: status.scan_count,
             run_duration_s: status.run_duration_s,
             earliest,
@@ -211,24 +203,24 @@ export function registerTools(server: McpServer, config: Config, pool: ClientPoo
           },
           hint: hints.join(" ") || undefined,
         },
-        config.maxOutputChars,
-        "Output was cut to fit the size limit. Aggregate in SPL, request fewer fields, or page with splunk_get_job_results using meta.sid and meta.next_offset.",
+        limits.chars,
+        "Size limit. Use fewer fields or splunk_get_job_results with meta.sid and meta.next_offset.",
       );
     },
   );
 
   tool(
     "splunk_start_search",
-    "Start a long-running SPL event search in the background and return its job id (sid) immediately. Same query rules as splunk_search. Follow up with splunk_get_job_status and then splunk_get_job_results, using the same environment.",
+    "Start an asynchronous SPL search. Poll splunk_get_job_status, then fetch results.",
     {
-      query: z.string().describe("SPL event search without host filter. Must not start with a pipe."),
+      query: z.string(),
       earliest: earliestParam(config.defaultEarliest),
       latest: latestParam,
       app: appParam,
       ...scopeShape,
     },
     async (args, ctx) => {
-      const { client } = ctx;
+      const { client, limits } = ctx;
       const { scoped, earliest, latest, app } = prepare(args, ctx);
       const sid = await createJob(client, scoped.query, { earliest, latest, app });
       return ok(
@@ -246,16 +238,16 @@ export function registerTools(server: McpServer, config: Config, pool: ClientPoo
           },
           hint: "Poll splunk_get_job_status with this sid until is_done is true, then call splunk_get_job_results.",
         },
-        config.maxOutputChars,
+        limits.chars,
       );
     },
   );
 
   tool(
     "splunk_get_job_status",
-    "Check whether a search job is finished and how far it has progressed. Only works for jobs started by splunk_search or splunk_start_search in this session, in the same environment.",
-    { sid: z.string().describe("Search job id returned by splunk_start_search or splunk_search.") },
-    async ({ sid }, { client }) => {
+    "Check search progress and completion.",
+    { sid: z.string() },
+    async ({ sid }, { client, limits }) => {
       const status = await jobStatus(client, sid);
       return ok(
         {
@@ -268,21 +260,21 @@ export function registerTools(server: McpServer, config: Config, pool: ClientPoo
               ? "Done. Call splunk_get_job_results."
               : "Still running. Check again in a few seconds.",
         },
-        config.maxOutputChars,
+        limits.chars,
       );
     },
   );
 
   tool(
     "splunk_get_job_results",
-    "Fetch a page of results from a finished search job that was started by splunk_search or splunk_start_search in this session. Use offset to page through large result sets.",
+    "Read a finished job page or revisit selected rows with mode=full.",
     {
-      sid: z.string().describe("Search job id."),
+      sid: z.string(),
       offset,
-      max_rows: maxRows(100),
-      fields: z.array(z.string()).optional().describe("Return only these fields."),
+      max_rows: maxRows,
+      fields: z.array(z.string()).optional(),
     },
-    async (args, { client }) => {
+    async (args, { client, limits }) => {
       const status = await jobStatus(client, args.sid);
       if (status.is_failed) {
         throw new SplunkMcpError("JOB_FAILED", `Search job failed: ${status.messages.join(" | ")}`, {
@@ -296,53 +288,56 @@ export function registerTools(server: McpServer, config: Config, pool: ClientPoo
         });
       }
       const off = args.offset ?? 0;
-      const limit = clampRows(args.max_rows, 100, config);
-      const { rows, fetched, blocked } = await jobResults(client, args.sid, {
+      const limit = clampRows(args.max_rows, limits.rows, config);
+      const { rows, fetched, positions, blocked } = await jobResults(client, args.sid, {
         offset: off,
         count: limit,
+        rawLimit: limits.raw,
         fields: args.fields,
         blockedHosts: client.env.blockedHosts,
       });
-      const more = off + fetched < status.result_count;
+      const truncated = off + fetched < status.result_count;
+      const more = truncated && fetched > 0;
       return ok(
         {
           data: rows,
+          positions,
           meta: {
             environment: client.env.name,
             sid: args.sid,
             count: rows.length,
             total: status.result_count,
             offset: off,
-            truncated: more,
+            truncated,
             ...(more ? { next_offset: off + fetched } : {}),
             ...(blocked > 0 ? { blocked_rows: blocked } : {}),
           },
           hint:
-            [more ? `More results available. Call again with offset=${off + fetched}.` : undefined, blockedNote(blocked)]
+            [more ? "More results at meta.next_offset." : truncated ? "Empty page. Do not retry this offset." : undefined, blockedNote(blocked)]
               .filter(Boolean)
               .join(" ") || undefined,
         },
-        config.maxOutputChars,
+        limits.chars,
       );
     },
   );
 
   tool(
     "splunk_cancel_job",
-    "Cancel a running search job that is no longer needed. Only affects the user's own search job, no data is changed.",
-    { sid: z.string().describe("Search job id.") },
-    async ({ sid }, { client }) => {
+    "Cancel a search job in this session.",
+    { sid: z.string() },
+    async ({ sid }, { client, limits }) => {
       assertOwnJob(sid, client.env.name);
       await client.post(`/services/search/v2/jobs/${enc(sid)}/control`, { action: "cancel" });
-      return ok({ data: { sid, cancelled: true }, controlDataKeys: ["sid"], meta: { environment: client.env.name } }, config.maxOutputChars);
+      return ok({ data: { sid, cancelled: true }, controlDataKeys: ["sid"], meta: { environment: client.env.name } }, limits.chars);
     },
   );
 
   tool(
     "splunk_validate_spl",
-    "Check an SPL query without running it: first against this server's rules (event search only, no subsearches or macros, allowed commands), then for Splunk syntax. Use this before an expensive search or after an error.",
-    { query: z.string().describe("SPL query to check."), app: appParam },
-    async (args, { client }) => {
+    "Check local rules and Splunk syntax without running the search.",
+    { query: z.string(), app: appParam },
+    async (args, { client, limits }) => {
       validateQuery(args.query, client.env, config.redactor);
       const q = applyScope(args.query, client.env).query;
       const app = args.app ?? client.env.app;
@@ -368,7 +363,7 @@ export function registerTools(server: McpServer, config: Config, pool: ClientPoo
             },
             meta: { environment: client.env.name, effective_query: q },
           },
-          config.maxOutputChars,
+          limits.chars,
         );
       } catch (err) {
         if (err instanceof SplunkMcpError && err.code === "SPL_SYNTAX") {
@@ -378,7 +373,7 @@ export function registerTools(server: McpServer, config: Config, pool: ClientPoo
               meta: { environment: client.env.name },
               hint: "Fix the query according to the Splunk messages.",
             },
-            config.maxOutputChars,
+            limits.chars,
           );
         }
         throw err;
@@ -389,12 +384,12 @@ export function registerTools(server: McpServer, config: Config, pool: ClientPoo
   // ---------------------------------------------------------------- 3.2 discovery
   tool(
     "splunk_list_indexes",
-    "List the indexes the current user can see, with event counts and time coverage. Call this first when you do not know where the data lives.",
+    "Find visible indexes, counts and time coverage.",
     {
       filter: z.string().optional().describe("Substring of the index name."),
-      include_internal: z.boolean().optional().describe("Also list internal indexes (_internal, _audit, ...). Default false."),
+      include_internal: z.boolean().optional().describe("Include internal indexes."),
     },
-    async (args, { client }) => {
+    async (args, { client, limits }) => {
       const res = await client.get<Feed>("/services/data/indexes", { count: 0, datatype: "all" });
       const allowed = new Set(client.env.allowedIndexes.map((x) => x.toLowerCase()));
       const rows = (res.entry ?? [])
@@ -417,21 +412,21 @@ export function registerTools(server: McpServer, config: Config, pool: ClientPoo
           meta: { environment: client.env.name, count: rows.length },
           hint: "Next: splunk_list_sourcetypes for an index to see which sourcetypes or hosts send data.",
         },
-        config.maxOutputChars,
+        limits.chars,
       );
     },
   );
 
   tool(
     "splunk_list_sourcetypes",
-    "List the sourcetypes or sources (log files) that the hosts of the environment send, with event counts and first/last time. Use this to find out which kinds of logs exist in an environment.",
+    "Discover sourcetypes or sources by event count and time range.",
     {
-      index: z.string().optional().describe("Index name. Default: the environment's default index, otherwise the role's default indexes."),
-      kind: z.enum(["sourcetypes", "sources"]).optional().describe("What to list. Default sourcetypes."),
+      index: z.string().optional().describe("Defaults to environment or role indexes."),
+      kind: z.enum(["sourcetypes", "sources"]).optional(),
       earliest: earliestParam("-7d"),
-      max_rows: maxRows(100),
+      max_rows: maxRows,
     },
-    async (args, { client }) => {
+    async (args, { client, limits }) => {
       const kind = args.kind ?? "sourcetypes";
       const field = kind === "sourcetypes" ? "sourcetype" : "source";
       const index = args.index ?? client.env.defaultIndex;
@@ -444,7 +439,7 @@ export function registerTools(server: McpServer, config: Config, pool: ClientPoo
           });
         }
       }
-      const limit = clampRows(args.max_rows, 100, config);
+      const limit = clampRows(args.max_rows, limits.rows, config);
       // Built by the server, not by the model: an indexed-field query limited to the environment's hosts.
       const where = [allowedIndexClause(client.env), index ? `index=${quote(index)}` : undefined, hostClause(client.env.hosts), client.env.blockedHosts.length > 0 ? blockedClause(client.env.blockedHosts) : undefined]
         .filter(Boolean)
@@ -456,6 +451,7 @@ export function registerTools(server: McpServer, config: Config, pool: ClientPoo
         latest: "now",
         app: client.env.app,
         maxRows: limit,
+        rawLimit: limits.raw,
       });
       const data = rows.map((r) => ({
         name: r[field] ?? null,
@@ -469,41 +465,42 @@ export function registerTools(server: McpServer, config: Config, pool: ClientPoo
           meta: { environment: client.env.name, hosts: client.env.hosts, kind, index: index ?? "(role default indexes)", earliest, count: data.length },
           hint: "Next: splunk_get_field_summary to see which fields the data has.",
         },
-        config.maxOutputChars,
+        limits.chars,
       );
     },
   );
 
   tool(
     "splunk_get_field_summary",
-    "Show which fields exist in the environment's data, how often they occur and example values. Use this before writing a search that filters or groups by fields you have not seen yet.",
+    "Discover fields, frequencies and example values.",
     {
-      index: z.string().optional().describe("Index name. Default: the environment's default index, otherwise the role's default indexes."),
-      sourcetype: z.string().optional().describe("Default: the configured default sourcetype."),
+      index: z.string().optional().describe("Defaults to environment or role indexes."),
+      sourcetype: z.string().optional(),
       earliest: earliestParam("-1h"),
-      sample_size: z.number().int().min(1).optional().describe("Number of events to sample. Default 5000."),
-      max_fields: z.number().int().min(1).optional().describe("Maximum fields to return. Default 50."),
+      sample_size: z.number().int().min(1).optional().describe("Default: 5000."),
+      max_fields: z.number().int().min(1).optional(),
     },
-    async (args, { client }) => {
+    async (args, { client, limits }) => {
       if (args.index) assertIndexName(args.index);
       const sample = Math.min(args.sample_size ?? 5000, 50000);
-      const maxFields = Math.min(args.max_fields ?? 50, 200);
+      const maxFields = Math.min(args.max_fields ?? limits.fields, 200, config.maxRows);
       if (args.sourcetype) validateQuery(`sourcetype=${quote(args.sourcetype)}`, client.env, config.redactor);
       if (args.index) validateQuery(`index=${args.index}`, client.env, config.redactor);
       const scoped = applyScope("", client.env, { index: args.index, sourcetype: args.sourcetype });
-      const query = `${scoped.query} | head ${sample} | fieldsummary maxvals=5 | sort - count | head ${maxFields}`;
+      const query = `${scoped.query} | head ${sample} | fieldsummary maxvals=${limits.examples} | sort - count | head ${maxFields}`;
       const earliest = args.earliest ?? "-1h";
       const { rows } = await runSearch(client, config, query, {
         earliest,
         latest: "now",
         app: client.env.app,
         maxRows: maxFields,
+        rawLimit: limits.raw,
       });
       const data = rows.map((r) => {
         let top: unknown = [];
         try {
           const parsed = JSON.parse(String(r.values ?? "[]")) as Array<{ value: unknown }>;
-          top = parsed.slice(0, 5).map((v) => v.value);
+          top = parsed.slice(0, limits.examples).map((v) => v.value);
         } catch {
           top = [];
         }
@@ -527,16 +524,16 @@ export function registerTools(server: McpServer, config: Config, pool: ClientPoo
           meta: { environment: client.env.name, hosts: client.env.hosts, earliest, count: data.length, effective_query: query },
           hint: data.length === 0 ? "No events in this slice. Widen the time range or check the sourcetype." : undefined,
         },
-        config.maxOutputChars,
+        limits.chars,
       );
     },
   );
 
   tool(
     "splunk_get_server_info",
-    "Return Splunk version, server roles, license state and health. Use this to check connectivity or when behaviour depends on the Splunk version.",
+    "Check connectivity, version, roles, license and health.",
     {},
-    async (_args, { client }) => {
+    async (_args, { client, limits }) => {
       const info = await client.get<Feed>("/services/server/info");
       const c = info.entry?.[0]?.content ?? {};
       let health: unknown = null;
@@ -560,16 +557,16 @@ export function registerTools(server: McpServer, config: Config, pool: ClientPoo
           },
           meta: { environment: client.env.name },
         },
-        config.maxOutputChars,
+        limits.chars,
       );
     },
   );
 
   tool(
     "splunk_get_current_user",
-    "Return the authenticated Splunk user with roles and capabilities. Use this to explain permission errors.",
+    "Inspect user, roles and capabilities for permission issues.",
     {},
-    async (_args, { client }) => {
+    async (_args, { client, limits }) => {
       const res = await client.get<Feed>("/services/authentication/current-context");
       const c = res.entry?.[0]?.content ?? {};
       return ok(
@@ -583,7 +580,7 @@ export function registerTools(server: McpServer, config: Config, pool: ClientPoo
           },
           meta: { environment: client.env.name },
         },
-        config.maxOutputChars,
+        limits.chars,
       );
     },
   );
@@ -594,16 +591,16 @@ export function registerTools(server: McpServer, config: Config, pool: ClientPoo
 
   tool(
     "splunk_list_saved_searches",
-    "List saved searches (reports and alerts) with their schedule and owner. Use splunk_get_saved_search to see the SPL of one.",
+    "Find reports and alerts by name, schedule or type.",
     {
       filter: z.string().optional().describe("Substring of the name."),
       app: anyAppParam,
-      only_alerts: z.boolean().optional().describe("Only entries with an alert condition or alert actions."),
-      only_scheduled: z.boolean().optional().describe("Only scheduled searches."),
-      max_rows: maxRows(50),
+      only_alerts: z.boolean().optional().describe("Require alert conditions or actions."),
+      only_scheduled: z.boolean().optional(),
+      max_rows: maxRows,
       offset,
     },
-    async (args, { client }) => {
+    async (args, { client, limits }) => {
       const res = await client.get<Feed>(`/servicesNS/-/${enc(args.app ?? "-")}/saved/searches`, {
         count: 0,
         search: sanitizeFilter(args.filter),
@@ -626,7 +623,7 @@ export function registerTools(server: McpServer, config: Config, pool: ClientPoo
         .filter((r) => !args.only_alerts || r.is_alert)
         .filter((r) => !args.only_scheduled || r.is_scheduled);
       const off = args.offset ?? 0;
-      const limit = clampRows(args.max_rows, 50, config);
+      const limit = clampRows(args.max_rows, limits.rows, config);
       const page = all.slice(off, off + limit);
       const more = off + page.length < all.length;
       return ok(
@@ -642,7 +639,7 @@ export function registerTools(server: McpServer, config: Config, pool: ClientPoo
           },
           hint: more ? `More entries available. Call again with offset=${off + page.length} or use filter.` : undefined,
         },
-        config.maxOutputChars,
+        limits.chars,
       );
     },
   );
@@ -660,9 +657,9 @@ export function registerTools(server: McpServer, config: Config, pool: ClientPoo
 
   tool(
     "splunk_get_saved_search",
-    "Return the full definition of one saved search: SPL, time range, schedule, alert condition and actions.",
-    { name: z.string().describe("Exact name of the saved search."), app: anyAppParam },
-    async (args, { client }) => {
+    "Inspect saved SPL, schedule and alert settings.",
+    { name: z.string(), app: anyAppParam },
+    async (args, { client, limits }) => {
       const e = await loadSavedSearch(client, args.name, args.app);
       const c = e.content ?? {};
       return ok(
@@ -687,22 +684,22 @@ export function registerTools(server: McpServer, config: Config, pool: ClientPoo
           },
           meta: { environment: client.env.name },
         },
-        config.maxOutputChars,
+        limits.chars,
       );
     },
   );
 
   tool(
     "splunk_run_saved_search",
-    "Run the SPL of an existing saved search now, limited to the hosts of the environment, and return the results. Alert actions are not triggered. Only works if the saved SPL is a plain event search (no leading pipe, subsearches, macros or commands that read other data).",
+    "Run scoped saved event SPL without triggering alert actions.",
     {
-      name: z.string().describe("Exact name of the saved search."),
+      name: z.string(),
       app: anyAppParam,
       earliest: z.string().optional().describe("Overrides the saved start of the time range."),
       latest: z.string().optional().describe("Overrides the saved end of the time range."),
-      max_rows: maxRows(100),
+      max_rows: maxRows,
     },
-    async (args, { client }) => {
+    async (args, { client, limits }) => {
       const e = await loadSavedSearch(client, args.name, args.app);
       const spl = String(e.content?.search ?? "");
       // The stored SPL is never dispatched as is: it goes through the same checks
@@ -711,23 +708,26 @@ export function registerTools(server: McpServer, config: Config, pool: ClientPoo
       const scoped = applyScope(spl, client.env);
       const earliest = args.earliest ?? String(e.content?.["dispatch.earliest_time"] || config.defaultEarliest);
       const latest = args.latest ?? String(e.content?.["dispatch.latest_time"] || "now");
-      const limit = clampRows(args.max_rows, 100, config);
-      const { sid, status, rows, fetched, blocked } = await runSearch(client, config, scoped.query, {
+      const limit = clampRows(args.max_rows, limits.rows, config);
+      const { sid, status, rows, fetched, positions, blocked } = await runSearch(client, config, scoped.query, {
         earliest,
         latest,
         app: e.acl?.app ?? client.env.app,
         maxRows: limit,
+        rawLimit: limits.raw,
       });
       const truncated = status.result_count > fetched;
       return ok(
         {
           data: rows,
+          positions,
           meta: {
             environment: client.env.name,
             sid,
             count: rows.length,
             total: status.result_count,
             offset: 0,
+            ...(truncated && fetched > 0 ? { next_offset: fetched } : {}),
             truncated,
             run_duration_s: status.run_duration_s,
             earliest,
@@ -738,28 +738,28 @@ export function registerTools(server: McpServer, config: Config, pool: ClientPoo
           },
           hint:
             [
-              truncated
-                ? `Showing ${fetched} of ${status.result_count} results. Call splunk_get_job_results with sid and offset=${fetched}.`
+              truncated && fetched > 0
+                ? "Use splunk_get_job_results with meta.sid and meta.next_offset."
                 : undefined,
               blockedNote(blocked),
             ]
               .filter(Boolean)
               .join(" ") || undefined,
         },
-        config.maxOutputChars,
+        limits.chars,
       );
     },
   );
 
   tool(
     "splunk_list_fired_alerts",
-    "List alerts that have triggered recently (names, counts, times only; the alert results themselves are not accessible). Without name: one row per alert with its trigger count. With name: the individual trigger events with time and severity.",
+    "List trigger counts or, with name, individual alert triggers.",
     {
-      name: z.string().optional().describe("Alert name for the individual trigger events."),
-      max_rows: maxRows(50),
+      name: z.string().optional(),
+      max_rows: maxRows,
     },
-    async (args, { client }) => {
-      const limit = clampRows(args.max_rows, 50, config);
+    async (args, { client, limits }) => {
+      const limit = clampRows(args.max_rows, limits.rows, config);
       if (!args.name) {
         const res = await client.get<Feed>("/servicesNS/-/-/alerts/fired_alerts", { count: limit });
         const data = (res.entry ?? [])
@@ -771,7 +771,7 @@ export function registerTools(server: McpServer, config: Config, pool: ClientPoo
             meta: { environment: client.env.name, count: data.length },
             hint: data.length > 0 ? "Call again with name to see when and why an alert triggered." : "No alerts have triggered.",
           },
-          config.maxOutputChars,
+          limits.chars,
         );
       }
       const res = await client.get<Feed>(`/servicesNS/-/-/alerts/fired_alerts/${enc(args.name)}`, { count: limit });
@@ -782,7 +782,7 @@ export function registerTools(server: McpServer, config: Config, pool: ClientPoo
         triggered_count: Number(e.content?.triggered_alerts ?? 0),
         app: e.acl?.app ?? null,
       }));
-      return ok({ data, meta: { environment: client.env.name, count: data.length } }, config.maxOutputChars);
+      return ok({ data, meta: { environment: client.env.name, count: data.length } }, limits.chars);
     },
   );
 
@@ -813,22 +813,28 @@ export function registerTools(server: McpServer, config: Config, pool: ClientPoo
 
   tool(
     "splunk_list_knowledge_objects",
-    "List Splunk knowledge objects of one type: macros, lookups, data models, dashboards or installed apps.",
+    "Find knowledge objects or installed apps.",
     {
-      type: z.enum(["macros", "lookups", "datamodels", "dashboards", "apps"]).describe("Kind of object to list."),
+      type: z.enum(["macros", "lookups", "datamodels", "dashboards", "apps"]),
       filter: z.string().optional().describe("Substring of the name."),
       app: anyAppParam,
-      max_rows: maxRows(50),
+      max_rows: maxRows,
       offset,
     },
-    async (args, { client }) => {
+    async (args, { client, limits }) => {
       const path =
         args.type === "apps" ? "/services/apps/local" : `/servicesNS/-/${enc(args.app ?? "-")}/${KO_PATHS[args.type]}`;
       const off = args.offset ?? 0;
-      const limit = clampRows(args.max_rows, 50, config);
+      const limit = clampRows(args.max_rows, limits.rows, config);
       const res = await client.get<Feed>(path, { count: limit, offset: off, search: sanitizeFilter(args.filter) });
-      const data = (res.entry ?? [])
-        .filter((e) => contains(e.name, args.filter))
+      const entries = res.entry ?? [];
+      const positions: number[] = [];
+      const data = entries
+        .filter((e, i) => {
+          if (!contains(e.name, args.filter)) return false;
+          positions.push(i);
+          return true;
+        })
         .map((e) => ({
           name: e.name,
           app: e.acl?.app ?? null,
@@ -836,11 +842,12 @@ export function registerTools(server: McpServer, config: Config, pool: ClientPoo
           sharing: e.acl?.sharing ?? null,
           summary: koSummary(args.type, e.content ?? {}),
         }));
-      const total = res.paging?.total ?? data.length;
-      const more = off + data.length < total;
+      const total = res.paging?.total ?? off + entries.length;
+      const more = entries.length > 0 && off + entries.length < total;
       return ok(
         {
           data,
+          positions,
           meta: {
             environment: client.env.name,
             type: args.type,
@@ -848,24 +855,24 @@ export function registerTools(server: McpServer, config: Config, pool: ClientPoo
             total,
             offset: off,
             truncated: more,
-            ...(more ? { next_offset: off + data.length } : {}),
+            ...(more ? { next_offset: off + entries.length } : {}),
           },
-          hint: more ? `More entries available. Call again with offset=${off + data.length} or use filter.` : undefined,
+          hint: more ? `More entries available. Call again with offset=${off + entries.length} or use filter.` : undefined,
         },
-        config.maxOutputChars,
+        limits.chars,
       );
     },
   );
 
   tool(
     "splunk_get_knowledge_object",
-    "Return the full definition of one macro, lookup, data model or dashboard (configuration only, no data rows).",
+    "Read one object definition, configuration only.",
     {
-      type: z.enum(["macros", "lookups", "datamodels", "dashboards"]).describe("Kind of object."),
-      name: z.string().describe("Exact name of the object."),
+      type: z.enum(["macros", "lookups", "datamodels", "dashboards"]),
+      name: z.string(),
       app: anyAppParam,
     },
-    async (args, { client }) => {
+    async (args, { client, limits }) => {
       const res = await client.get<Feed>(`/servicesNS/-/${enc(args.app ?? "-")}/${KO_PATHS[args.type]}/${enc(args.name)}`);
       const e = res.entry?.[0];
       if (!e) {
@@ -916,7 +923,7 @@ export function registerTools(server: McpServer, config: Config, pool: ClientPoo
           data: { name: e.name, app: e.acl?.app ?? null, owner: e.acl?.owner ?? null, ...definition },
           meta: { environment: client.env.name, type: args.type },
         },
-        config.maxOutputChars,
+        limits.chars,
       );
     },
   );
@@ -925,22 +932,22 @@ export function registerTools(server: McpServer, config: Config, pool: ClientPoo
   if (config.enableKvstore)
   tool(
     "splunk_query_kvstore",
-    "Read records from a KV store collection. Omit collection to list the collections of an app.",
+    "Read KV records. Omit collection to list collections.",
     {
       app: appParam,
-      collection: z.string().optional().describe("Collection name. Omit to list collections."),
+      collection: z.string().optional(),
       query: z.string().optional().describe('MongoDB-style filter as JSON string, e.g. {"status":"open"}.'),
-      fields: z.array(z.string()).optional().describe("Return only these fields."),
+      fields: z.array(z.string()).optional(),
       sort: z.string().optional().describe("Sort order, e.g. _key:1 (ascending) or updated:-1 (descending)."),
-      max_rows: maxRows(100),
+      max_rows: maxRows,
       offset,
     },
-    async (args, { client }) => {
+    async (args, { client, limits }) => {
       const app = args.app ?? client.env.app;
       if (!args.collection) {
         const res = await client.get<Feed>(`/servicesNS/nobody/${enc(app)}/storage/collections/config`, { count: 0 });
         const data = (res.entry ?? []).map((e) => ({ name: e.name, app: e.acl?.app ?? null }));
-        return ok({ data, meta: { environment: client.env.name, app, count: data.length } }, config.maxOutputChars);
+        return ok({ data, meta: { environment: client.env.name, app, count: data.length } }, limits.chars);
       }
       if (args.query) {
         try {
@@ -950,18 +957,19 @@ export function registerTools(server: McpServer, config: Config, pool: ClientPoo
         }
       }
       const off = args.offset ?? 0;
-      const limit = clampRows(args.max_rows, 100, config);
+      const limit = clampRows(args.max_rows, limits.rows, config);
       const rows = await client.get<Row[]>(
         `/servicesNS/nobody/${enc(app)}/storage/collections/data/${enc(args.collection)}`,
         { query: args.query, fields: args.fields?.join(","), sort: args.sort, limit, skip: off },
         true,
       );
       const all = Array.isArray(rows) ? rows : [];
-      const { rows: data, blocked } = dropBlockedRows(all, client.env.blockedHosts);
+      const { rows: data, blocked, positions } = dropBlockedRows(all, client.env.blockedHosts);
       const maybeMore = all.length === limit;
       return ok(
         {
           data,
+          positions,
           meta: {
             environment: client.env.name,
             app,
@@ -977,24 +985,20 @@ export function registerTools(server: McpServer, config: Config, pool: ClientPoo
               .filter(Boolean)
               .join(" ") || undefined,
         },
-        config.maxOutputChars,
+        limits.chars,
       );
     },
   );
 
 }
 
-export const SERVER_INSTRUCTIONS = `Read-only access to one self-hosted Splunk instance. An "environment" is a fixed set of hosts on that instance.
-
-Rules:
-- Every tool needs "environment". If the user did not name one, call splunk_list_environments and ask. Never guess, never switch environment on your own.
-- Every search is automatically limited to the hosts of the chosen environment. This cannot be changed. Do not add host filters yourself.
-- Some hosts are blocked because their data is confidential. If you get BLOCKED_HOST or QUERY_NOT_ALLOWED, do not look for another way to reach that data; tell the user.
-- Write plain event searches: search terms, then pipes (stats, eval, where, rex, timechart, top, ...). No leading pipe, no subsearches in [ ], no macros, no append/join/lookup/tstats/inputlookup.
-- Values like [lastName#3fa9c2d1] are pseudonyms for personal data: the same value always gives the same pseudonym, so you can count and correlate them, but the real value is not available. Do not try to recover it. Pseudonymised fields can be filtered and grouped (stats ... by), not copied, renamed or extracted.
-- meta.effective_query shows the SPL that actually ran, including the default sourcetype and exclusion filters.
-- Explore before guessing: splunk_list_sourcetypes shows which logs exist, splunk_get_field_summary shows the available fields.
-- Always use a time range and aggregate in SPL instead of pulling raw events. Keep max_rows small.
-- When meta.truncated is true the result is incomplete: narrow the search or page with splunk_get_job_results.
-- A job id (sid) only works in the environment and session that created it.
-- On AUTH_FAILED or LOGIN_BLOCKED stop and tell the user. Do not retry.`;
+export function serverInstructions(config: Config): string {
+  const { eco, full } = profiles;
+  return `Read-only Splunk. Use the user's environment. If missing, call splunk_list_environments and ask. Never guess or switch.
+Scope and host filters are automatic. Never bypass BLOCKED_HOST or QUERY_NOT_ALLOWED. Stop and report AUTH_FAILED or LOGIN_BLOCKED without retrying.
+Use event terms then pipes. No host filters, leading pipe, subsearches, macros, append/join/lookup/tstats/inputlookup. Check meta.effective_query. Discover sourcetypes and fields if needed.
+Pseudonyms like [lastName#3fa9c2d1] are stable. Filter or group only. Never recover, copy, rename or extract protected values.
+Set a time range (latest defaults to now), aggregate in SPL and select fields.
+Optional mode per call (default ${config.defaultMode}): eco/full defaults to ${eco.rows}/${full.rows} rows (max ${config.maxRows}), ${eco.raw}/${full.raw} _raw chars, ${eco.fields}/${full.fields} summary fields. Start with the configured default. Use full for needed detail.
+Reuse sid in the same session and environment. For detail use splunk_get_job_results with mode=full, original offset and small max_rows. If truncated, page only via meta.next_offset or narrow the request. Never repeat an unchanged page.`;
+}

@@ -1,5 +1,6 @@
 import { SplunkMcpError } from "./errors.js";
 import { withConfigFiles } from "./files.js";
+import { MODES, profiles, type Mode } from "./mode.js";
 import { Redactor } from "./redact.js";
 
 export type TlsMode = "pinned" | "verify" | "insecure";
@@ -49,6 +50,7 @@ export interface Config {
   token?: string;
   locale: string;
   defaultEarliest: string;
+  defaultMode: Mode;
   maxRows: number;
   maxOutputChars: number;
   searchTimeoutS: number;
@@ -244,6 +246,17 @@ export function loadConfig(rawEnv: Env = process.env, readFiles = rawEnv === pro
     );
   }
 
+  const configuredMode = clean(env.SPLUNK_DEFAULT_MODE) ?? "eco";
+  const defaultMode = MODES.find((mode) => mode === configuredMode);
+  if (!defaultMode) {
+    throw new SplunkMcpError("CONFIG_ERROR", "SPLUNK_DEFAULT_MODE must be eco or full.");
+  }
+  const maxOutputChars = int(env.SPLUNK_MAX_OUTPUT_CHARS, profiles.full.chars, "SPLUNK_MAX_OUTPUT_CHARS");
+  // Even the smallest error must fit as valid JSON.
+  if (maxOutputChars < 128) {
+    throw new SplunkMcpError("CONFIG_ERROR", "SPLUNK_MAX_OUTPUT_CHARS must be at least 128.");
+  }
+
   // Keep environments in a stable, readable order.
   const sorted = new Map([...environments.entries()].sort(([a], [b]) => a.localeCompare(b)));
 
@@ -260,7 +273,8 @@ export function loadConfig(rawEnv: Env = process.env, readFiles = rawEnv === pro
     locale: clean(env.SPLUNK_LOCALE) ?? "de-DE",
     defaultEarliest: clean(env.SPLUNK_DEFAULT_EARLIEST) ?? "-24h",
     maxRows: int(env.SPLUNK_MAX_ROWS, 1000, "SPLUNK_MAX_ROWS"),
-    maxOutputChars: int(env.SPLUNK_MAX_OUTPUT_CHARS, 40000, "SPLUNK_MAX_OUTPUT_CHARS"),
+    defaultMode,
+    maxOutputChars,
     searchTimeoutS: int(env.SPLUNK_SEARCH_TIMEOUT_S, 120, "SPLUNK_SEARCH_TIMEOUT_S"),
     enableKvstore: bool(env.SPLUNK_ENABLE_KVSTORE, false),
     allowHttp,

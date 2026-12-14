@@ -46,10 +46,11 @@ export function assertOwnJob(sid: string, environment: string): void {
 }
 
 /** Last line of defence: drops every row that comes from or mentions a blocked host. */
-export function dropBlockedRows(rows: Row[], blockedHosts: string[]): { rows: Row[]; blocked: number } {
+export function dropBlockedRows(rows: Row[], blockedHosts: string[]) {
   const kept: Row[] = [];
+  const positions: number[] = [];
   let blocked = 0;
-  for (const row of rows) {
+  for (const [index, row] of rows.entries()) {
     const hostValue = row.host;
     const hosts = Array.isArray(hostValue) ? hostValue.map(String) : hostValue === undefined ? [] : [String(hostValue)];
     const bad =
@@ -60,9 +61,12 @@ export function dropBlockedRows(rows: Row[], blockedHosts: string[]): { rows: Ro
           : typeof v === "string" && mentionsBlockedHost(v, blockedHosts),
       );
     if (bad) blocked++;
-    else kept.push(row);
+    else {
+      positions.push(index);
+      kept.push(row);
+    }
   }
-  return { rows: kept, blocked };
+  return { rows: kept, blocked, positions };
 }
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -139,8 +143,8 @@ export async function waitForJob(client: SplunkClient, sid: string, timeoutS: nu
 export async function jobResults(
   client: SplunkClient,
   sid: string,
-  opts: { offset: number; count: number; fields?: string[]; blockedHosts: string[] },
-): Promise<{ rows: Row[]; fetched: number; blocked: number; messages: string[] }> {
+  opts: { offset: number; count: number; fields?: string[]; blockedHosts: string[]; rawLimit?: number },
+) {
   assertOwnJob(sid, client.env.name);
   const res = await client.get<{ results?: Row[]; messages?: Array<{ type?: string; text?: string }> }>(
     `/services/search/v2/jobs/${enc(sid)}/results`,
@@ -148,13 +152,14 @@ export async function jobResults(
   );
   const raw = res.results ?? [];
   // Filter on the full rows, before any field selection hides the host.
-  const { rows: visibleRows, blocked } = dropBlockedRows(raw, opts.blockedHosts);
+  const { rows: visibleRows, blocked, positions } = dropBlockedRows(raw, opts.blockedHosts);
   // Redact complete rows before field selection and before cleanRow can shorten
   // _raw. Applying the redactor to the complete array preserves its cross-row
   // learning pass, including values in fields the caller did not request.
   const rows = applyRedaction(visibleRows);
   return {
-    rows: rows.map((r) => cleanRow(r, opts.fields)),
+    rows: rows.map((r) => cleanRow(r, opts.fields, opts.rawLimit)),
+    positions,
     fetched: raw.length,
     blocked,
     messages: (res.messages ?? []).map((m) => `${m.type ?? "INFO"}: ${m.text ?? ""}`),
@@ -183,14 +188,15 @@ export async function runSearch(
   client: SplunkClient,
   config: Config,
   query: string,
-  opts: { earliest: string; latest: string; app: string; maxRows: number; fields?: string[] },
-): Promise<{ sid: string; status: JobStatus; rows: Row[]; fetched: number; blocked: number; messages: string[] }> {
+  opts: { earliest: string; latest: string; app: string; maxRows: number; fields?: string[]; rawLimit: number },
+) {
   const sid = await createJob(client, query, { ...opts, autoCancelS: 300 });
   const status = await waitForJob(client, sid, config.searchTimeoutS);
   const res = await jobResults(client, sid, {
     offset: 0,
     count: opts.maxRows,
     fields: opts.fields,
+    rawLimit: opts.rawLimit,
     blockedHosts: client.env.blockedHosts,
   });
   return { sid, status, ...res };

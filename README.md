@@ -58,6 +58,7 @@ Danach gibt es drei Dateien, dazu optional eine vierte:
     "user": "dein.benutzer"
   },
 
+  "defaultMode": "eco",
   "app": "meine_app",
   "sourcetype": "mein:sourcetype",
   "excludeActuator": true,
@@ -108,11 +109,40 @@ Groß-/Kleinschreibung egal. Weitere Umgebungen sind einfach weitere Einträge.
 | `excludeActuator` | nein | `true` blendet Spring-`/actuator`-Aufrufe aus |
 | `actuatorField`, `excludeTerms` | nein | Feld mit dem Request-Pfad; weitere auszublendende Begriffe |
 | `redactionFile` | nein | anderer Pfad für die Pseudonymisierungs-Datei |
+| `defaultMode` | nein | `eco` (Standard) oder `full`, für jeden Aufruf mit `mode` überschreibbar |
 | `maxRows`, `maxOutputChars`, `searchTimeoutS`, `defaultEarliest`, `enableKvstore` | nein | Grenzwerte, siehe [tools.md](tools.md) |
 
 \* Eines von beiden muss gesetzt sein, sonst startet der Server nicht.
 
 Ein unbekannter Eintrag (Tippfehler) ist ein Fehler: Der Server startet nicht und nennt den Eintrag.
+
+#### ECO und FULL
+
+Ohne Konfigurationsänderung startet der Server im ECO-Modus. Für FULL als Standard setze auf oberster Ebene `"defaultMode": "full"` oder verwende `SPLUNK_DEFAULT_MODE=full`, wenn der Eintrag in der JSON-Datei fehlt. Nach einem Neustart zeigt `node dist/cli.js check` den Standard an.
+
+| Einstellung | `eco` | `full` |
+|---|---:|---:|
+| Standard für `max_rows` | 10 | 100 |
+| Zeichen pro JSON-Antwort einschließlich Metadaten | 8.000 | 40.000 |
+| Zeichen je `_raw` vor dem Kürzungshinweis | 300 | 2.000 |
+| Standard für `max_fields` | 15 | 50 |
+| Beispielwerte je Feld | 2 | 5 |
+
+Jedes Tool akzeptiert `mode` für genau einen Aufruf. Beide Modi verwenden dieselben Metadaten, Zeitbereiche und Sicherheitsregeln. Bei aktiver Pseudonymisierung entfällt wie bisher der Link `web_url`, da er die Suchanfrage enthält. Kleinere globale Grenzen für `maxRows` und `maxOutputChars` gelten in beiden Modi.
+
+Für einen ersten Überblick genügt beispielsweise ein Aufruf von `splunk_search` mit diesen Parametern.
+
+```json
+{"environment":"TEST","query":"level=ERROR","earliest":"-1h","mode":"eco"}
+```
+
+Um das erste Ereignis genauer zu lesen, übernimmt die KI die `meta.sid` aus der Antwort und ruft in derselben Sitzung `splunk_get_job_results` auf. Die Suche läuft dabei nur einmal.
+
+```json
+{"environment":"TEST","sid":"<meta.sid>","offset":0,"max_rows":1,"fields":["_time","_raw"],"mode":"full"}
+```
+
+Zum Weiterblättern dient `meta.next_offset`. Fehlt dieser Wert bei gekürzten Daten, wähle weniger Felder oder wechsle von ECO zu FULL. Eine unveränderte Anfrage würde dieselbe Seite liefern.
 
 ### 3. `.env`
 

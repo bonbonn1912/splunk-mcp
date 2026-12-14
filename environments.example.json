@@ -5,6 +5,7 @@
     "user": "dein.benutzer"
   },
 
+  "defaultMode": "eco",
   "app": "meine_app",
   "sourcetype": "mein:sourcetype",
   "excludeActuator": true,
